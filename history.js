@@ -3,6 +3,7 @@
 // @namespace    mal-full-history
 // @version      1.0.0
 // @description  Dedicated multi-page watch/read history dashboard from MAL with exact durations, heatmap, timeline, stats, and missing episode/date trackers
+// @icon         https://myanimelist.net/favicon.ico
 // @match        https://myanimelist.net/*
 // @exclude      https://myanimelist.net/ajaxtb.php*
 // @grant        GM_getValue
@@ -21,14 +22,27 @@
      STORAGE & CONSTANTS
   ============================================================ */
   const KEY = "malhist_v3";
+  const NOTES_KEY = "malhist_notes_v1";
+  const DAY_MS = 864e5;
   const MIN_EST_TS = new Date(2018, 7, 1, 12).getTime(); // 2018-08-01
-  const TWO_YEARS_MS = 2 * 365 * 864e5;
-  const BINGE_GAP_MS = 2 * 864e5;
+  const TWO_YEARS_MS = 2 * 365 * DAY_MS;
+  const BINGE_GAP_MS = 2 * DAY_MS;
   const PAGE = 100;
-  const MONTHS = { jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5, jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11 };
+  const LIST_PAGE_SIZE = 300;
+
+  const MONTHS = {
+    jan: 0, feb: 1, mar: 2, apr: 3, may: 4, jun: 5,
+    jul: 6, aug: 7, sep: 8, oct: 9, nov: 10, dec: 11
+  };
   const MNAMES = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
   const WDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
-  const STATUS_NAMES = { 1: "Watching", 2: "Completed", 3: "On-Hold", 4: "Dropped", 6: "Plan to Watch" };
+  const STATUS_NAMES = {
+    1: "Watching",
+    2: "Completed",
+    3: "On-Hold",
+    4: "Dropped",
+    6: "Plan to Watch"
+  };
 
   const INFO_TIPS = {
     backdated: {
@@ -53,54 +67,91 @@
     }
   };
 
+  const isPlainObject = (v) => Boolean(v) && typeof v === "object" && !Array.isArray(v);
   const emptyKind = () => ({ items: {}, recs: {}, lastSync: 0 });
   // mangaExceptions maps mangaId -> { title: string, startCh: number|null, extraRanges: string }
-  const defaultCache = () => ({ user: "", anime: emptyKind(), manga: emptyKind(), mangaExceptions: {}, notes: "" });
+  const defaultCache = () => ({
+    user: "",
+    anime: emptyKind(),
+    manga: emptyKind(),
+    mangaExceptions: {},
+    showPersonalNotes: false,
+    notes: ""
+  });
+
+  function loadPersonalNotes(legacyNotes = "") {
+    const stored = GM_getValue(NOTES_KEY, "");
+    if (typeof stored === "string" && stored.length > 0) return stored;
+    if (typeof legacyNotes === "string" && legacyNotes.length > 0) {
+      GM_setValue(NOTES_KEY, legacyNotes);
+      return legacyNotes;
+    }
+    return "";
+  }
 
   function loadCache() {
     const base = defaultCache();
+    let legacyNotes = "";
     try {
-      const p = JSON.parse(GM_getValue(KEY, "") || "null");
-      if (p && typeof p === "object") {
-        base.user = String(p.user || "");
-        for (const k of ["anime", "manga"]) {
-          if (p[k] && typeof p[k] === "object") {
-            base[k].items = typeof p[k].items === "object" && p[k].items ? p[k].items : {};
-            base[k].recs = typeof p[k].recs === "object" && p[k].recs ? p[k].recs : {};
-            base[k].lastSync = Number(p[k].lastSync) || 0;
+      const parsed = JSON.parse(GM_getValue(KEY, "") || "null");
+      if (isPlainObject(parsed)) {
+        base.user = String(parsed.user || "");
+        for (const kind of ["anime", "manga"]) {
+          const section = parsed[kind];
+          if (isPlainObject(section)) {
+            base[kind].items = isPlainObject(section.items) ? section.items : {};
+            base[kind].recs = isPlainObject(section.recs) ? section.recs : {};
+            base[kind].lastSync = Number(section.lastSync) || 0;
           }
         }
-        if (p.mangaExceptions && typeof p.mangaExceptions === "object") {
-          base.mangaExceptions = p.mangaExceptions;
+        if (isPlainObject(parsed.mangaExceptions)) {
+          base.mangaExceptions = parsed.mangaExceptions;
         }
-        if (typeof p.notes === "string") {
-          base.notes = p.notes;
+        if (typeof parsed.showPersonalNotes === "boolean") {
+          base.showPersonalNotes = parsed.showPersonalNotes;
+        }
+        if (typeof parsed.notes === "string") {
+          legacyNotes = parsed.notes;
         }
       }
     } catch (_) {}
+    base.notes = loadPersonalNotes(legacyNotes);
     return base;
   }
 
   let cache = loadCache();
-  const save = () => GM_setValue(KEY, JSON.stringify(cache));
+
+  function buildPublicCachePayload() {
+    const { notes: _omitNotes, ...publicCache } = cache;
+    return publicCache;
+  }
+
+  function save() {
+    GM_setValue(NOTES_KEY, String(cache.notes || ""));
+    GM_setValue(KEY, JSON.stringify(buildPublicCachePayload()));
+  }
 
   /* ============================================================
      HELPERS, RANGES & DATE PARSING
   ============================================================ */
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({
+    "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+  }[c]));
   const cmpStr = (a, b) => String(a ?? "").localeCompare(String(b ?? ""));
   const pad = (n) => String(n).padStart(2, "0");
-  const dayKey = (ts) => {
+
+  function dayKey(ts) {
     const d = new Date(ts);
     return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-  };
-  const fmtDT = (ts, est = false) => {
+  }
+
+  function fmtDT(ts, est = false) {
     if (!ts) return "unknown";
     if (est) return `${dayKey(ts)} (est.)`;
     const d = new Date(ts);
     return `${dayKey(ts)} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-  };
+  }
 
   function normalizeImgUrl(raw) {
     const s = String(raw || "").trim();
@@ -117,7 +168,8 @@
       if (!token) continue;
       const rng = token.match(/^(\d+)\s*[-–]\s*(\d+)$/);
       if (rng) {
-        const a = Math.min(+rng[1], +rng[2]), b = Math.max(+rng[1], +rng[2]);
+        const a = Math.min(+rng[1], +rng[2]);
+        const b = Math.max(+rng[1], +rng[2]);
         for (let n = a; n <= b; n++) if (n > 0) set.add(n);
       } else if (/^\d+$/.test(token)) {
         const n = +token;
@@ -127,9 +179,7 @@
     return set;
   }
 
-  function getMangaException(id) {
-    return cache.mangaExceptions?.[String(id)] || null;
-  }
+  const getMangaException = (id) => cache.mangaExceptions?.[String(id)] || null;
 
   function isMangaChapterEligible(id, ch, loggedSet) {
     if (loggedSet.has(ch)) return true;
@@ -138,17 +188,19 @@
     const startCh = Number(ex.startCh) || 0;
     const extraSet = parseChapterRanges(ex.extraRanges || "");
     if (extraSet.has(ch)) return true;
-    if (startCh > 0) return ch >= startCh;
-    return true;
+    return startCh > 0 ? ch >= startCh : true;
   }
 
   function fmtDuration(sec) {
     if (!sec || sec <= 0) return "0m";
     const s = Math.round(sec);
     if (s < 60) return `${s}s`;
-    const m = Math.floor(s / 60), rem = s % 60;
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
     if (m < 10 && rem > 0) return `${m}m ${rem}s`;
-    const rm = Math.round(s / 60), h = Math.floor(rm / 60), hm = rm % 60;
+    const rm = Math.round(s / 60);
+    const h = Math.floor(rm / 60);
+    const hm = rm % 60;
     if (h === 0) return `${hm}m`;
     return h >= 100 ? `${h.toLocaleString()}h` : (hm ? `${h}h ${hm}m` : `${h}h`);
   }
@@ -166,7 +218,8 @@
   }
 
   function detectNumericOrder(texts) {
-    let mdy = 0, dmy = 0;
+    let mdy = 0;
+    let dmy = 0;
     for (const raw of texts) {
       const m = String(raw || "").match(/\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})\b/);
       if (!m) continue;
@@ -177,7 +230,8 @@
   }
 
   function parseNumericDate(a, b, yrStr, order) {
-    let mo, d;
+    let mo;
+    let d;
     if (a > 12) { d = a; mo = b - 1; }
     else if (b > 12) { mo = a - 1; d = b; }
     else if (order === "DMY") { d = a; mo = b - 1; }
@@ -193,19 +247,32 @@
     if (!s || /^00[-/.]00[-/.]00/.test(s)) return null;
     let parts = null;
     const iso = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
-    if (iso) parts = [+iso[1], (+iso[2] || 1) - 1, +iso[3] || 1];
-    else {
+    if (iso) {
+      parts = [+iso[1], (+iso[2] || 1) - 1, +iso[3] || 1];
+    } else {
       const num = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})$/);
-      if (num) {
-        const a = +num[1] || 1, b = +num[2] || 1;
-        parts = parseNumericDate(a, b, num[3], order);
-      }
+      if (num) parts = parseNumericDate(+num[1] || 1, +num[2] || 1, num[3], order);
     }
     if (!parts) return null;
     const [y, mo, d] = parts;
     if (!y || y > new Date().getFullYear() + 1 || mo < 0 || mo > 11 || d < 1 || d > 31) return null;
-    const dt = endOfDay ? new Date(y, mo, d, 23, 59, 59, 999) : new Date(y, mo, d, 0, 0, 0, 0);
+    const dt = endOfDay
+      ? new Date(y, mo, d, 23, 59, 59, 999)
+      : new Date(y, mo, d, 0, 0, 0, 0);
     return Number.isNaN(dt.getTime()) ? null : dt.getTime();
+  }
+
+  function parseTimeParts(clean) {
+    const tm = clean.match(/(\d{1,2}):(\d{2})\s*([ap]m)?/i);
+    if (!tm) return [0, 0];
+    let h = +tm[1];
+    const mi = +tm[2];
+    if (tm[3]) {
+      const pm = tm[3].toLowerCase() === "pm";
+      if (pm && h < 12) h += 12;
+      if (!pm && h === 12) h = 0;
+    }
+    return [h, mi];
   }
 
   function parseRecord(text, now = new Date(), order = "MDY") {
@@ -213,7 +280,10 @@
     const em = clean.match(/(?:Ep|Episode|Ch|Chapter)\.?\s*(\d+)/i);
     const ep = em ? parseInt(em[1], 10) : null;
 
-    let y, mo, d, ok = false;
+    let y;
+    let mo;
+    let d;
+    let ok = false;
 
     const tryMonthWord = (w, dayNum, yrNum) => {
       const mIdx = MONTHS[String(w || "").slice(0, 3).toLowerCase()];
@@ -225,7 +295,7 @@
         y = +yrNum;
       } else {
         y = now.getFullYear();
-        if (new Date(y, mo, d).getTime() > now.getTime() + 864e5) y--;
+        if (new Date(y, mo, d).getTime() > now.getTime() + DAY_MS) y--;
       }
       return true;
     };
@@ -237,33 +307,20 @@
     const mIso = !m1 && !m2 && clean.match(/(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
     const mNum = !m1 && !m2 && !mIso && clean.match(/(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})/);
 
-    if (m1) {
-      ok = tryMonthWord(m1[1], m1[2], m1[3]);
-    } else if (m2) {
-      ok = tryMonthWord(m2[2], m2[1], m2[3]);
-    } else if (mIso) {
-      [y, mo, d] = [+mIso[1], +mIso[2] - 1, +mIso[3]]; ok = true;
-    } else if (mNum) {
+    if (m1) ok = tryMonthWord(m1[1], m1[2], m1[3]);
+    else if (m2) ok = tryMonthWord(m2[2], m2[1], m2[3]);
+    else if (mIso) { [y, mo, d] = [+mIso[1], +mIso[2] - 1, +mIso[3]]; ok = true; }
+    else if (mNum) {
       const p = parseNumericDate(+mNum[1], +mNum[2], mNum[3], order);
       if (p) { [y, mo, d] = p; ok = true; }
     } else if (/\btoday\b/i.test(clean)) {
       [y, mo, d, ok] = [now.getFullYear(), now.getMonth(), now.getDate(), true];
     } else if (/\byesterday\b/i.test(clean)) {
-      const t = new Date(now.getTime() - 864e5);
+      const t = new Date(now.getTime() - DAY_MS);
       [y, mo, d, ok] = [t.getFullYear(), t.getMonth(), t.getDate(), true];
     }
 
-    let h = 0, mi = 0;
-    const tm = clean.match(/(\d{1,2}):(\d{2})\s*([ap]m)?/i);
-    if (tm) {
-      h = +tm[1]; mi = +tm[2];
-      if (tm[3]) {
-        const pm = tm[3].toLowerCase() === "pm";
-        if (pm && h < 12) h += 12;
-        if (!pm && h === 12) h = 0;
-      }
-    }
-
+    const [h, mi] = parseTimeParts(clean);
     let ts = null;
     if (ok) {
       const cand = new Date(y, mo, d, h, mi);
@@ -303,7 +360,7 @@
 
   async function fetchList(kind, user, onProgress) {
     const all = [];
-    for (let offset = 0; ; offset += 300) {
+    for (let offset = 0; ; offset += LIST_PAGE_SIZE) {
       onProgress(`Requesting ${kind} list for "${user}" (offset ${offset})…`);
       const res = await fetchRetry(`/${kind}list/${encodeURIComponent(user)}/load.json?offset=${offset}&status=7`, onProgress);
       let j;
@@ -311,7 +368,7 @@
       if (!Array.isArray(j)) throw new Error("Unexpected list response (private list or invalid username?)");
       all.push(...j);
       onProgress(`Reading ${kind} list… ${all.length} entries`);
-      if (j.length < 300) break;
+      if (j.length < LIST_PAGE_SIZE) break;
     }
     return all;
   }
@@ -320,12 +377,11 @@
     const isA = kind === "anime";
     const dur = isA ? (Number(e.anime_duration) || old?.duration || 0) : 0;
     const rawImg = isA ? e.anime_image_path : e.manga_image_path;
-    const img = normalizeImgUrl(rawImg) || old?.img || "";
     return {
       id: isA ? e.anime_id : e.manga_id,
       title: String((isA ? e.anime_title : e.manga_title) ?? ""),
       type: String((isA ? e.anime_media_type_string : e.manga_media_type_string) || "?"),
-      img,
+      img: normalizeImgUrl(rawImg) || old?.img || "",
       watched: (isA ? e.num_watched_episodes : e.num_read_chapters) || 0,
       total: (isA ? e.anime_num_episodes : e.manga_num_chapters) || 0,
       duration: dur,
@@ -378,27 +434,30 @@
     const rawItems = [...doc.querySelectorAll(".spaceit_pad")].map((el) => el.textContent);
     const order = detectNumericOrder(rawItems);
     const now = new Date();
-    return rawItems.map((r) => parseRecord(r, now, order)).filter((r) => r[0] !== null || r[1] !== null).reverse();
+    return rawItems
+      .map((r) => parseRecord(r, now, order))
+      .filter((r) => r[0] !== null || r[1] !== null)
+      .reverse();
   }
 
   async function fetchAnimeDuration(id) {
     const res = await fetchRetry(`/anime/${encodeURIComponent(id)}`);
     const doc = new DOMParser().parseFromString(await res.text(), "text/html");
     for (const label of doc.querySelectorAll("span.dark_text")) {
-      if (/^Duration:/i.test(label.textContent.trim())) {
-        const clean = (label.parentElement?.textContent || "").replace(label.textContent, "").replace(/\s+/g, " ");
-        const h = +(clean.match(/(\d+)\s*hr\./i)?.[1] || 0);
-        const m = +(clean.match(/(\d+)\s*min\./i)?.[1] || 0);
-        const s = +(clean.match(/(\d+)\s*sec\./i)?.[1] || 0);
-        return h * 3600 + m * 60 + s;
-      }
+      if (!/^Duration:/i.test(label.textContent.trim())) continue;
+      const clean = (label.parentElement?.textContent || "").replace(label.textContent, "").replace(/\s+/g, " ");
+      const h = +(clean.match(/(\d+)\s*hr\./i)?.[1] || 0);
+      const m = +(clean.match(/(\d+)\s*min\./i)?.[1] || 0);
+      const s = +(clean.match(/(\d+)\s*sec\./i)?.[1] || 0);
+      return h * 3600 + m * 60 + s;
     }
     return 0;
   }
 
   async function runPool(items, workerFn, label, delayMs, refresh) {
     sync.total = items.length;
-    let idx = 0, sinceSave = 0;
+    let idx = 0;
+    let sinceSave = 0;
     const worker = async () => {
       while (!sync.cancel) {
         const i = idx++;
@@ -413,6 +472,13 @@
       }
     };
     await Promise.all([worker(), worker()]);
+  }
+
+  function finishSync(refresh, message) {
+    sync.msg = message;
+    save();
+    sync.running = false;
+    refresh();
   }
 
   async function runSync(kind, user, full, refresh) {
@@ -448,13 +514,13 @@
       }, "Syncing", 350, refresh);
 
       if (!sync.cancel) store.lastSync = Date.now();
-      sync.msg = sync.cancel ? "Cancelled (progress saved)" : `Done. ${sync.total} entr${sync.total === 1 ? "y" : "ies"} updated.`;
+      const msg = sync.cancel
+        ? "Cancelled (progress saved)"
+        : `Done. ${sync.total} entr${sync.total === 1 ? "y" : "ies"} updated.`;
+      finishSync(refresh, msg);
     } catch (e) {
-      sync.msg = "Error: " + e.message;
+      finishSync(refresh, "Error: " + e.message);
     }
-    save();
-    sync.running = false;
-    refresh();
   }
 
   async function runFetchMissingDurations(refresh) {
@@ -469,10 +535,10 @@
       it.durationFetched = true;
       store.items[it.id] = it;
     }, "Fetching durations", 450, refresh);
-    sync.msg = sync.cancel ? "Cancelled (progress saved)" : `Done. Fetched exact durations for ${sync.done} anime.`;
-    save();
-    sync.running = false;
-    refresh();
+    const msg = sync.cancel
+      ? "Cancelled (progress saved)"
+      : `Done. Fetched exact durations for ${sync.done} anime.`;
+    finishSync(refresh, msg);
   }
 
   /* ============================================================
@@ -497,49 +563,47 @@
     });
   }
 
+  function parseClampedDates(it, order) {
+    const rawStart = parseListDate(it.startDate, false, order);
+    const rawEnd = parseListDate(it.endDate, true, order);
+    return {
+      startTs: rawStart ? Math.max(rawStart, MIN_EST_TS) : null,
+      endTs: rawEnd ? Math.max(rawEnd, MIN_EST_TS) : null
+    };
+  }
+
   function analyzeEntry(it, recs, listDateOrder, kind = "anime") {
     const loggedSet = new Set();
     const epBounds = new Map();
     let maxLoggedEp = 0;
 
-    const rawStart = parseListDate(it.startDate, false, listDateOrder);
-    const rawEnd = parseListDate(it.endDate, true, listDateOrder);
-    const startTs = rawStart ? Math.max(rawStart, MIN_EST_TS) : null;
-    const endTs = rawEnd ? Math.max(rawEnd, MIN_EST_TS) : null;
-
+    const { startTs, endTs } = parseClampedDates(it, listDateOrder);
     const validRecs = getValidRecs(it, recs, endTs);
 
     for (const [rawEp, ts] of validRecs) {
       const ep = Number(rawEp);
-      if (Number.isInteger(ep) && ep > 0) {
-        loggedSet.add(ep);
-        if (ep > maxLoggedEp) maxLoggedEp = ep;
-        if (ts) {
-          const cur = epBounds.get(ep);
-          if (!cur) epBounds.set(ep, [ts, ts]);
-          else { cur[0] = Math.min(cur[0], ts); cur[1] = Math.max(cur[1], ts); }
-        }
-      }
+      if (!Number.isInteger(ep) || ep <= 0) continue;
+      loggedSet.add(ep);
+      if (ep > maxLoggedEp) maxLoggedEp = ep;
+      if (!ts) continue;
+      const cur = epBounds.get(ep);
+      if (!cur) epBounds.set(ep, [ts, ts]);
+      else { cur[0] = Math.min(cur[0], ts); cur[1] = Math.max(cur[1], ts); }
     }
 
     const upper = Math.max(it.watched, maxLoggedEp);
-
     const anchors = [];
     const sortedBounds = [...epBounds.entries()].sort((a, b) => a[0] - b[0]);
 
     const firstExactTs = sortedBounds.length ? Math.max(sortedBounds[0][1][0], MIN_EST_TS) : null;
-    if (startTs && (!firstExactTs || startTs <= firstExactTs)) {
-      anchors.push([0, startTs, startTs]);
-    }
+    if (startTs && (!firstExactTs || startTs <= firstExactTs)) anchors.push([0, startTs, startTs]);
 
     for (const [ep, [minT, maxT]] of sortedBounds) {
       anchors.push([ep, Math.max(minT, MIN_EST_TS), Math.max(maxT, MIN_EST_TS)]);
     }
 
     const lastExactTs = sortedBounds.length ? Math.max(sortedBounds[sortedBounds.length - 1][1][1], MIN_EST_TS) : null;
-    if (endTs && (!lastExactTs || endTs >= lastExactTs)) {
-      anchors.push([upper + 1, endTs, endTs]);
-    }
+    if (endTs && (!lastExactTs || endTs >= lastExactTs)) anchors.push([upper + 1, endTs, endTs]);
 
     const unlogged = [];
     let aIdx = -1;
@@ -547,26 +611,56 @@
       if (loggedSet.has(ep)) continue;
       if (kind === "manga" && !isMangaChapterEligible(it.id, ep, loggedSet)) continue;
       while (aIdx + 1 < anchors.length && anchors[aIdx + 1][0] <= ep) aIdx++;
-      const prev = aIdx >= 0 ? anchors[aIdx] : null;
-      const next = aIdx + 1 < anchors.length ? anchors[aIdx + 1] : null;
-      unlogged.push({ ep, prev, next });
+      unlogged.push({
+        ep,
+        prev: aIdx >= 0 ? anchors[aIdx] : null,
+        next: aIdx + 1 < anchors.length ? anchors[aIdx + 1] : null
+      });
     }
 
     return { loggedSet, epBounds, startTs, endTs, unlogged };
   }
 
+  function estimateBackdatedMap(unlogged, epBounds, maxTs) {
+    const estMap = new Map();
+    let ceilingTs = Infinity;
+    for (let i = unlogged.length - 1; i >= 0; i--) {
+      const { ep, prev, next } = unlogged[i];
+      let estTs = null;
+      if (prev && next) {
+        const span = next[1] - prev[1];
+        estTs = (span > TWO_YEARS_MS && epBounds.size === 0)
+          ? next[1]
+          : Math.round(prev[1] + span * ((ep - prev[0]) / Math.max(1, next[0] - prev[0])));
+      } else if (next) {
+        estTs = next[1];
+      } else if (prev) {
+        estTs = prev[1];
+      }
+
+      if (next && estTs !== null) {
+        ceilingTs = Math.min(ceilingTs, next[1]);
+        estTs = Math.min(estTs, ceilingTs);
+      }
+      if (estTs) estTs = estTs > maxTs ? null : Math.max(estTs, MIN_EST_TS);
+      estMap.set(ep, estTs);
+    }
+    return estMap;
+  }
+
   function buildRows(kind, includeBackdated = false) {
-    const s = cache[kind], rows = [];
+    const s = cache[kind];
+    const rows = [];
     const order = includeBackdated ? getListDateOrder(s) : "MDY";
-    const maxTs = Date.now() + 864e5;
+    const maxTs = Date.now() + DAY_MS;
 
     for (const id in s.items) {
       const it = s.items[id];
       if (!it) continue;
-      const title = String(it.title ?? ""), type = String(it.type ?? "?");
+      const title = String(it.title ?? "");
+      const type = String(it.type ?? "?");
       const dur = kind === "anime" ? itemDurationSec(it) : 0;
-      const rawEnd = parseListDate(it.endDate, true, order);
-      const endTs = rawEnd ? Math.max(rawEnd, MIN_EST_TS) : null;
+      const { endTs } = parseClampedDates(it, order);
       const recs = getValidRecs(it, s.recs[id], endTs);
 
       for (const [ep, ts] of recs) {
@@ -577,29 +671,7 @@
       const { epBounds, startTs, unlogged } = analyzeEntry(it, recs, order, kind);
       if (!startTs && !endTs && epBounds.size === 0) continue;
 
-      const estMap = new Map();
-      let ceilingTs = Infinity;
-      for (let i = unlogged.length - 1; i >= 0; i--) {
-        const { ep, prev, next } = unlogged[i];
-        let estTs = null;
-        if (prev && next) {
-          const span = next[1] - prev[1];
-          estTs = (span > TWO_YEARS_MS && epBounds.size === 0)
-            ? next[1]
-            : Math.round(prev[1] + span * ((ep - prev[0]) / Math.max(1, next[0] - prev[0])));
-        } else if (!prev && next) {
-          estTs = next[1];
-        } else if (next) estTs = next[1];
-        else if (prev) estTs = prev[1];
-
-        if (next && estTs !== null) {
-          ceilingTs = Math.min(ceilingTs, next[1]);
-          estTs = Math.min(estTs, ceilingTs);
-        }
-        if (estTs) estTs = estTs > maxTs ? null : Math.max(estTs, MIN_EST_TS);
-        estMap.set(ep, estTs);
-      }
-
+      const estMap = estimateBackdatedMap(unlogged, epBounds, maxTs);
       for (const { ep } of unlogged) {
         rows.push({ id, title, type, score: it.score || 0, ep, ts: estMap.get(ep) ?? null, dur, estimated: true });
       }
@@ -610,7 +682,8 @@
   function formatRanges(nums) {
     if (!nums.length) return "None";
     const out = [];
-    let s = nums[0], p = nums[0];
+    let s = nums[0];
+    let p = nums[0];
     for (let i = 1; i < nums.length; i++) {
       if (nums[i] === p + 1) p = nums[i];
       else { out.push(s === p ? `${s}` : `${s}–${p}`); s = p = nums[i]; }
@@ -620,15 +693,25 @@
   }
 
   function activeDateRange() {
-    let start = -Infinity, end = Infinity, active = false;
+    let start = -Infinity;
+    let end = Infinity;
+    let active = false;
     if (F.year !== "all") {
       start = new Date(+F.year, 0, 1).getTime();
       end = new Date(+F.year, 11, 31, 23, 59, 59, 999).getTime();
       active = true;
     }
-    if (F.from) { start = Math.max(start, new Date(F.from + "T00:00:00").getTime()); active = true; }
-    if (F.to) { end = Math.min(end, new Date(F.to + "T23:59:59.999").getTime()); active = true; }
+    if (F.from) { start = Math.max(start, new Date(`${F.from}T00:00:00`).getTime()); active = true; }
+    if (F.to) { end = Math.min(end, new Date(`${F.to}T23:59:59.999`).getTime()); active = true; }
     return { rangeStart: start, rangeEnd: end, hasDateFilter: active };
+  }
+
+  function matchesTitleFilters(it, q) {
+    const title = String(it.title ?? "");
+    const type = String(it.type ?? "?");
+    if (F.types && !F.types.has(type)) return null;
+    if (q && !title.toLowerCase().includes(q)) return null;
+    return { title, type };
   }
 
   function computeMissing(kind) {
@@ -637,18 +720,17 @@
     const { rangeStart, rangeEnd, hasDateFilter } = activeDateRange();
     const order = getListDateOrder(store);
     const results = [];
-    let totalMissing = 0, totalMissingSec = 0;
+    let totalMissing = 0;
+    let totalMissingSec = 0;
 
     for (const id in store.items) {
       const it = store.items[id];
       if (!it || it.watched <= 0) continue;
-      const title = String(it.title ?? ""), type = String(it.type ?? "?");
-      if (F.types && !F.types.has(type)) continue;
-      if (q && !title.toLowerCase().includes(q)) continue;
+      const meta = matchesTitleFilters(it, q);
+      if (!meta) continue;
 
       const dur = kind === "anime" ? itemDurationSec(it) : 0;
-      const rawEnd = parseListDate(it.endDate, true, order);
-      const endClamp = rawEnd ? Math.max(rawEnd, MIN_EST_TS) : null;
+      const { endTs: endClamp } = parseClampedDates(it, order);
       const recs = getValidRecs(it, store.recs[id], endClamp);
       const { loggedSet, startTs, endTs, unlogged } = analyzeEntry(it, recs, order, kind);
       const missingList = [];
@@ -668,10 +750,18 @@
       totalMissing += missingList.length;
       totalMissingSec += missingList.length * dur;
       results.push({
-        id: it.id, title, type, watched: it.watched, total: it.total,
-        loggedUnique: loggedSet.size, missingCount: missingList.length,
-        missingList, ranges: formatRanges(missingList),
-        dateSpan: (startTs || endTs) ? `${startTs ? dayKey(startTs) : "?"} → ${endTs ? dayKey(endTs) : "?"}` : ""
+        id: it.id,
+        title: meta.title,
+        type: meta.type,
+        watched: it.watched,
+        total: it.total,
+        loggedUnique: loggedSet.size,
+        missingCount: missingList.length,
+        missingList,
+        ranges: formatRanges(missingList),
+        dateSpan: (startTs || endTs)
+          ? `${startTs ? dayKey(startTs) : "?"} → ${endTs ? dayKey(endTs) : "?"}`
+          : ""
       });
     }
     return { results, totalMissing, totalMissingSec, hasDateFilter };
@@ -682,22 +772,22 @@
     const q = F.q.trim().toLowerCase();
     const order = getListDateOrder(store);
     const items = [];
-    let missingStartCount = 0, missingEndCount = 0;
+    let missingStartCount = 0;
+    let missingEndCount = 0;
 
     for (const id in store.items) {
       const it = store.items[id];
       if (!it) continue;
       const status = Number(it.status) || 0;
-      if (status === 6) continue;
-      if ((Number(it.watched) || 0) <= 0) continue;
-      const title = String(it.title ?? ""), type = String(it.type ?? "?");
-      if (F.types && !F.types.has(type)) continue;
-      if (q && !title.toLowerCase().includes(q)) continue;
+      if (status === 6 || (Number(it.watched) || 0) <= 0) continue;
+      const meta = matchesTitleFilters(it, q);
+      if (!meta) continue;
 
       const hasStart = Boolean(parseListDate(it.startDate, false, order));
       const hasEnd = Boolean(parseListDate(it.endDate, true, order));
-
-      const isOngoing = status === 1 || (kind === "anime" && Number(it.airingStatus) === 1) || (kind === "manga" && Number(it.publishingStatus) === 1);
+      const isOngoing = status === 1
+        || (kind === "anime" && Number(it.airingStatus) === 1)
+        || (kind === "manga" && Number(it.publishingStatus) === 1);
       const needsStart = !hasStart;
       const needsEnd = status === 2 && !isOngoing && !hasEnd;
 
@@ -707,8 +797,8 @@
 
       items.push({
         id: it.id,
-        title,
-        type,
+        title: meta.title,
+        type: meta.type,
         statusLabel: STATUS_NAMES[status] || (status ? `Status ${status}` : "–"),
         watched: it.watched,
         total: it.total,
@@ -720,66 +810,40 @@
     return { items, missingStartCount, missingEndCount };
   }
 
-  function computeStats(rows) {
-    const days = new Map(), titles = new Map(), titleSec = new Map(), types = new Map(), titleScores = new Map();
-    const titleYearCounts = new Map();
-    const wd = Array(7).fill(0), hr = Array(24).fill(0), byMonth = new Map(), byYear = new Map(), secByYear = new Map();
-    let totalSec = 0, exactCount = 0;
+  function incrementMap(map, key, delta = 1) {
+    map.set(key, (map.get(key) || 0) + delta);
+  }
 
-    for (const r of rows) {
-      const sec = r.dur || 0;
-      totalSec += sec;
-      if (!r.estimated) exactCount++;
-      titles.set(r.title, (titles.get(r.title) || 0) + 1);
-      titleSec.set(r.title, (titleSec.get(r.title) || 0) + sec);
-      if (!titleScores.has(r.title)) titleScores.set(r.title, r.score || 0);
-      types.set(r.type, (types.get(r.type) || 0) + 1);
-
-      if (!r.ts) continue;
-      const d = new Date(r.ts), k = dayKey(r.ts);
-      days.set(k, (days.get(k) || 0) + 1);
-      wd[(d.getDay() + 6) % 7]++;
-      if (!r.estimated) hr[d.getHours()]++;
-      const mk = `${d.getFullYear()}-${pad(d.getMonth() + 1)}`;
-      byMonth.set(mk, (byMonth.get(mk) || 0) + 1);
-      const yr = d.getFullYear();
-      byYear.set(yr, (byYear.get(yr) || 0) + 1);
-      secByYear.set(yr, (secByYear.get(yr) || 0) + sec);
-
-      if (!titleYearCounts.has(r.title)) titleYearCounts.set(r.title, new Map());
-      const tyMap = titleYearCounts.get(r.title);
-      tyMap.set(yr, (tyMap.get(yr) || 0) + 1);
-    }
-
+  function computeMeanScoreByYear(titleScores, titleYearCounts, byYear) {
     const scoreDist = Array.from({ length: 10 }, (_, i) => [String(10 - i), 0]);
-    let scored = 0, scoreSum = 0;
     const yearScoresRaw = new Map();
+    let scored = 0;
+    let scoreSum = 0;
 
     for (const [title, sc] of titleScores.entries()) {
-      if (sc >= 1 && sc <= 10) {
-        scoreDist[10 - sc][1]++;
-        scored++;
-        scoreSum += sc;
+      if (sc < 1 || sc > 10) continue;
+      scoreDist[10 - sc][1]++;
+      scored++;
+      scoreSum += sc;
 
-        const tyMap = titleYearCounts.get(title);
-        if (tyMap && tyMap.size) {
-          let bestYr = null, bestCnt = -1;
-          for (const [yr, cnt] of tyMap.entries()) {
-            if (cnt > bestCnt || (cnt === bestCnt && yr > bestYr)) {
-              bestCnt = cnt;
-              bestYr = yr;
-            }
-          }
-          if (bestYr !== null) {
-            if (!yearScoresRaw.has(bestYr)) yearScoresRaw.set(bestYr, []);
-            yearScoresRaw.get(bestYr).push(sc);
-          }
+      const tyMap = titleYearCounts.get(title);
+      if (!tyMap?.size) continue;
+      let bestYr = null;
+      let bestCnt = -1;
+      for (const [yr, cnt] of tyMap.entries()) {
+        if (cnt > bestCnt || (cnt === bestCnt && yr > bestYr)) {
+          bestCnt = cnt;
+          bestYr = yr;
         }
+      }
+      if (bestYr !== null) {
+        if (!yearScoresRaw.has(bestYr)) yearScoresRaw.set(bestYr, []);
+        yearScoresRaw.get(bestYr).push(sc);
       }
     }
 
     const curYear = new Date().getFullYear();
-    const startChartYr = Math.min(2018, ...[...byYear.keys(), curYear]);
+    const startChartYr = Math.min(2018, ...byYear.keys(), curYear);
     const meanScoreByYear = new Map();
     for (let y = startChartYr; y <= curYear; y++) {
       const list = yearScoresRaw.get(y) || [];
@@ -787,21 +851,77 @@
       meanScoreByYear.set(y, list.length ? +(sum / list.length).toFixed(2) : 0);
     }
 
-    let streak = 0, cur = 0, prev = null;
+    return {
+      scoreDist,
+      avgScore: scored ? (scoreSum / scored).toFixed(2) : "–",
+      meanScoreByYear,
+      startChartYr,
+      curYear
+    };
+  }
+
+  function computeStreakAndBusiest(days) {
+    let streak = 0;
+    let cur = 0;
+    let prev = null;
     for (const k of [...days.keys()].sort()) {
-      const t = new Date(k + "T12:00:00").getTime();
-      cur = prev !== null && Math.round((t - prev) / 864e5) === 1 ? cur + 1 : 1;
+      const t = new Date(`${k}T12:00:00`).getTime();
+      cur = prev !== null && Math.round((t - prev) / DAY_MS) === 1 ? cur + 1 : 1;
       streak = Math.max(streak, cur);
       prev = t;
     }
 
     let busiest = ["–", 0];
     days.forEach((v, k) => { if (v > busiest[1]) busiest = [k, v]; });
+    return { streak, busiest };
+  }
+
+  function computeStats(rows) {
+    const days = new Map();
+    const titles = new Map();
+    const titleSec = new Map();
+    const types = new Map();
+    const titleScores = new Map();
+    const titleYearCounts = new Map();
+    const wd = Array(7).fill(0);
+    const hr = Array(24).fill(0);
+    const byMonth = new Map();
+    const byYear = new Map();
+    const secByYear = new Map();
+    let totalSec = 0;
+    let exactCount = 0;
+
+    for (const r of rows) {
+      const sec = r.dur || 0;
+      totalSec += sec;
+      if (!r.estimated) exactCount++;
+      incrementMap(titles, r.title);
+      incrementMap(titleSec, r.title, sec);
+      if (!titleScores.has(r.title)) titleScores.set(r.title, r.score || 0);
+      incrementMap(types, r.type);
+
+      if (!r.ts) continue;
+      const d = new Date(r.ts);
+      const k = dayKey(r.ts);
+      const yr = d.getFullYear();
+      incrementMap(days, k);
+      wd[(d.getDay() + 6) % 7]++;
+      if (!r.estimated) hr[d.getHours()]++;
+      incrementMap(byMonth, `${yr}-${pad(d.getMonth() + 1)}`);
+      incrementMap(byYear, yr);
+      incrementMap(secByYear, yr, sec);
+
+      if (!titleYearCounts.has(r.title)) titleYearCounts.set(r.title, new Map());
+      incrementMap(titleYearCounts.get(r.title), yr);
+    }
+
+    const scoreStats = computeMeanScoreByYear(titleScores, titleYearCounts, byYear);
+    const { streak, busiest } = computeStreakAndBusiest(days);
 
     return {
-      days, titles, titleSec, types, scoreDist,
-      avgScore: scored ? (scoreSum / scored).toFixed(2) : "–",
-      wd, hr, byMonth, byYear, secByYear, meanScoreByYear, startChartYr, curYear,
+      days, titles, titleSec, types,
+      ...scoreStats,
+      wd, hr, byMonth, byYear, secByYear,
       totalSec, exactCount, streak, busiest, activeDays: days.size
     };
   }
@@ -920,25 +1040,22 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
   let activeHoverKey = "";
   let ganttTickIndex = new Map();
 
-  function infoBtn(key) {
-    if (!INFO_TIPS[key]) return "";
-    return `<button type="button" class="info-btn" data-info="${esc(key)}" title="How this works" aria-label="Info">i</button>`;
-  }
+  const infoBtn = (key) => (INFO_TIPS[key]
+    ? `<button type="button" class="info-btn" data-info="${esc(key)}" title="How this works" aria-label="Info">i</button>`
+    : "");
 
   function hideInfoPopover() {
     F.infoKey = null;
-    if (infoEl) {
-      infoEl.classList.remove("show");
-      infoEl.innerHTML = "";
-    }
+    if (!infoEl) return;
+    infoEl.classList.remove("show");
+    infoEl.innerHTML = "";
   }
 
   function toggleInfoPopover(key, anchorEl) {
     const tip = INFO_TIPS[key];
     if (!tip || !infoEl) return;
-    if (F.infoKey === key && infoEl.classList.contains("show")) {
-      return hideInfoPopover();
-    }
+    if (F.infoKey === key && infoEl.classList.contains("show")) return hideInfoPopover();
+
     F.infoKey = key;
     infoEl.innerHTML = `<b>${esc(tip.title)}</b><div>${esc(tip.body)}</div>`;
     infoEl.classList.add("show");
@@ -946,32 +1063,34 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
     const rect = anchorEl.getBoundingClientRect();
     const w = infoEl.offsetWidth || 280;
     const h = infoEl.offsetHeight || 80;
-    let left = Math.min(window.innerWidth - w - 10, Math.max(10, rect.left));
-    let top = rect.bottom + 6;
-    if (top + h > window.innerHeight - 10) top = Math.max(10, rect.top - h - 6);
+    const left = Math.min(window.innerWidth - w - 10, Math.max(10, rect.left));
+    const top = rect.bottom + 6 + h > window.innerHeight - 10
+      ? Math.max(10, rect.top - h - 6)
+      : rect.bottom + 6;
     infoEl.style.left = `${left}px`;
     infoEl.style.top = `${top}px`;
   }
 
   function positionHoverCard(clientX, clientY) {
-    if (!hoverEl || !hoverEl.classList.contains("show")) return;
+    if (!hoverEl?.classList.contains("show")) return;
     const padPx = 14;
     const w = hoverEl.offsetWidth || 210;
     const h = hoverEl.offsetHeight || 330;
-    let left = clientX + padPx;
-    let top = clientY + padPx;
-    if (left + w > window.innerWidth - 8) left = Math.max(8, clientX - w - padPx);
-    if (top + h > window.innerHeight - 8) top = Math.max(8, window.innerHeight - h - 8);
+    const left = clientX + padPx + w > window.innerWidth - 8
+      ? Math.max(8, clientX - w - padPx)
+      : clientX + padPx;
+    const top = clientY + padPx + h > window.innerHeight - 8
+      ? Math.max(8, window.innerHeight - h - 8)
+      : clientY + padPx;
     hoverEl.style.left = `${left}px`;
     hoverEl.style.top = `${top}px`;
   }
 
   function hideHoverCard() {
     activeHoverKey = "";
-    if (hoverEl) {
-      hoverEl.classList.remove("show", "tick-tip");
-      hoverEl.innerHTML = "";
-    }
+    if (!hoverEl) return;
+    hoverEl.classList.remove("show", "tick-tip");
+    hoverEl.innerHTML = "";
   }
 
   function showTickTooltip(target, clientX, clientY) {
@@ -1000,8 +1119,8 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
     const bits = [it.type];
     if (it.score > 0) bits.push(`★ ${it.score}`);
     if (it.watched > 0) {
-      const u = kind === "anime" ? "ep" : "ch";
-      bits.push(`${it.watched}${it.total ? `/${it.total}` : ""} ${u}`);
+      const unit = kind === "anime" ? "ep" : "ch";
+      bits.push(`${it.watched}${it.total ? `/${it.total}` : ""} ${unit}`);
     }
     return {
       title: String(it.title || ""),
@@ -1010,11 +1129,18 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
     };
   }
 
+  function hoverCardHtml(info, placeholder = "") {
+    const media = info.img
+      ? `<img src="${esc(info.img)}" alt="${esc(info.title)}">`
+      : `<div class="hc-ph">${esc(placeholder || "Loading cover…")}</div>`;
+    const meta = info.meta ? `<div class="hc-meta">${esc(info.meta)}</div>` : "";
+    return `${media}<div class="hc-title">${esc(info.title)}</div>${meta}`;
+  }
+
   async function showHoverCard(target, clientX, clientY) {
     if (!hoverEl) return;
-    if (target.dataset.tickKey) {
-      return showTickTooltip(target, clientX, clientY);
-    }
+    if (target.dataset.tickKey) return showTickTooltip(target, clientX, clientY);
+
     const kind = target.dataset.imgKind;
     const id = target.dataset.imgId;
     if (!kind || !id) return hideHoverCard();
@@ -1025,60 +1151,69 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
 
     activeHoverKey = key;
     hoverEl.className = "hover-card show";
-    hoverEl.innerHTML = info.img
-      ? `<img src="${esc(info.img)}" alt="${esc(info.title)}"><div class="hc-title">${esc(info.title)}</div>${info.meta ? `<div class="hc-meta">${esc(info.meta)}</div>` : ""}`
-      : `<div class="hc-ph">Loading cover…</div><div class="hc-title">${esc(info.title)}</div>${info.meta ? `<div class="hc-meta">${esc(info.meta)}</div>` : ""}`;
+    hoverEl.innerHTML = hoverCardHtml(info);
     positionHoverCard(clientX, clientY);
 
-    if (!info.img) {
-      const fetched = await fetchEntryImage(kind, id);
-      if (activeHoverKey !== key || !hoverEl) return;
-      if (fetched) {
-        hoverEl.innerHTML = `<img src="${esc(fetched)}" alt="${esc(info.title)}"><div class="hc-title">${esc(info.title)}</div>${info.meta ? `<div class="hc-meta">${esc(info.meta)}</div>` : ""}`;
-        positionHoverCard(clientX, clientY);
-      } else {
-        const ph = hoverEl.querySelector(".hc-ph");
-        if (ph) ph.textContent = "No cover available";
-      }
+    if (info.img) return;
+    const fetched = await fetchEntryImage(kind, id);
+    if (activeHoverKey !== key || !hoverEl) return;
+    if (fetched) {
+      hoverEl.innerHTML = hoverCardHtml({ ...info, img: fetched });
+      positionHoverCard(clientX, clientY);
+    } else {
+      const ph = hoverEl.querySelector(".hc-ph");
+      if (ph) ph.textContent = "No cover available";
     }
   }
 
   function open() {
     if (host) { host.style.display = ""; return render(); }
-    const user = cache.user || (document.querySelector("a.header-profile-link, .header-profile-link")?.textContent.trim()) || (prompt("Your MAL username:") || "").trim();
+    const detectedUser = document.querySelector("a.header-profile-link, .header-profile-link")?.textContent.trim();
+    const user = cache.user || detectedUser || (prompt("Your MAL username:") || "").trim();
     if (!user) return;
     cache.user = user;
     save();
 
     host = document.createElement("div");
     sh = host.attachShadow({ mode: "open" });
-    sh.innerHTML = `<style>${CSS}</style><div class="root"><header id="hdr"></header><main><div id="sync-slot"></div><div id="filters-slot"></div><div id="content-slot"></div></main><div id="modal-slot"></div><div id="hover-card" class="hover-card"></div><div id="info-popover" class="info-popover"></div></div>`;
+    sh.innerHTML = `
+      <style>${CSS}</style>
+      <div class="root">
+        <header id="hdr"></header>
+        <main><div id="sync-slot"></div><div id="filters-slot"></div><div id="content-slot"></div></main>
+        <div id="modal-slot"></div>
+        <div id="hover-card" class="hover-card"></div>
+        <div id="info-popover" class="info-popover"></div>
+      </div>`;
     hoverEl = sh.getElementById("hover-card");
     infoEl = sh.getElementById("info-popover");
     document.documentElement.appendChild(host);
-    sh.addEventListener("click", onClick);
-    sh.addEventListener("change", onChange);
-    sh.addEventListener("input", onInput);
-    sh.addEventListener("mouseover", onMouseOver);
-    sh.addEventListener("mousemove", onMouseMove);
-    sh.addEventListener("mouseout", onMouseOut);
+
+    for (const [evt, fn] of [
+      ["click", onClick], ["change", onChange], ["input", onInput],
+      ["mouseover", onMouseOver], ["mousemove", onMouseMove], ["mouseout", onMouseOut]
+    ]) {
+      sh.addEventListener(evt, fn);
+    }
     render(true);
   }
 
   function filteredRows() {
-    const from = F.from ? new Date(F.from + "T00:00:00").getTime() : -Infinity;
-    const to = F.to ? new Date(F.to + "T23:59:59.999").getTime() : Infinity;
+    const from = F.from ? new Date(`${F.from}T00:00:00`).getTime() : -Infinity;
+    const to = F.to ? new Date(`${F.to}T23:59:59.999`).getTime() : Infinity;
     const q = F.q.trim().toLowerCase();
-    return rowsCache.filter((r) =>
-      (!F.types || F.types.has(r.type)) &&
-      (F.year === "all" || (r.ts && new Date(r.ts).getFullYear() === +F.year)) &&
-      ((!F.from && !F.to) || (r.ts && r.ts >= from && r.ts <= to)) &&
-      (!q || String(r.title ?? "").toLowerCase().includes(q))
-    );
+    return rowsCache.filter((r) => {
+      const yr = r.ts ? new Date(r.ts).getFullYear() : null;
+      return (!F.types || F.types.has(r.type))
+        && (F.year === "all" || yr === +F.year)
+        && ((!F.from && !F.to) || (r.ts && r.ts >= from && r.ts <= to))
+        && (!q || String(r.title ?? "").toLowerCase().includes(q));
+    });
   }
 
   function vbars(entries, { fmtVal = (v) => v || "", wide = false, showTop = true } = {}) {
-    const max = Math.max(1, ...entries.map((e) => e[1])), compact = entries.length > 18;
+    const max = Math.max(1, ...entries.map((e) => e[1]));
+    const compact = entries.length > 18;
     return `<div class="vbars ${wide ? "wide" : ""}">${entries.map(([l, v, full]) => {
       const top = showTop && (!compact || v > max * 0.15) ? esc(fmtVal(v)) : "";
       return `<div class="col" title="${esc(`${full || l}: ${fmtVal(v) || 0}`)}"><em>${top}</em><i style="height:${(v / max) * 100}%"></i><small>${esc(l)}</small></div>`;
@@ -1087,20 +1222,29 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
 
   function hbars(entries, fmtVal = (v) => v) {
     const max = Math.max(1, ...entries.map((e) => e[1]));
-    return `<div class="hbars">${entries.map(([l, v]) => `<div class="row"><div class="t" title="${esc(l)}">${esc(l)}</div><div class="b"><i style="width:${(v / max) * 100}%"></i></div><div class="n">${esc(fmtVal(v))}</div></div>`).join("")}</div>`;
+    return `<div class="hbars">${entries.map(([l, v]) => `
+      <div class="row">
+        <div class="t" title="${esc(l)}">${esc(l)}</div>
+        <div class="b"><i style="width:${(v / max) * 100}%"></i></div>
+        <div class="n">${esc(fmtVal(v))}</div>
+      </div>`).join("")}</div>`;
   }
 
   function renderHeatmap(daysMap, yearFilter) {
     const end = yearFilter !== "all" ? new Date(+yearFilter, 11, 31, 12) : new Date();
-    const start = new Date(end.getTime() - 364 * 864e5);
+    const start = new Date(end.getTime() - 364 * DAY_MS);
     start.setDate(start.getDate() - ((start.getDay() + 6) % 7));
+    const unit = F.kind === "anime" ? "ep" : "ch";
     const cells = [];
+
     for (let d = new Date(start); d <= end; d.setDate(d.getDate() + 1)) {
-      const k = dayKey(d.getTime()), c = daysMap.get(k) || 0;
+      const k = dayKey(d.getTime());
+      const c = daysMap.get(k) || 0;
       const lvl = c === 0 ? 0 : c <= 2 ? 1 : c <= 5 ? 2 : c <= 10 ? 3 : 4;
-      cells.push(`<div class="hm-cell hm-${lvl}" title="${k}: ${c} ${F.kind === "anime" ? "ep" : "ch"}"></div>`);
+      cells.push(`<div class="hm-cell hm-${lvl}" title="${k}: ${c} ${unit}"></div>`);
     }
-    return `<div class="heatmap-wrap"><div class="heatmap">${cells.join("")}</div></div><div class="hm-legend"><span>Less</span>${[0, 1, 2, 3, 4].map((i) => `<div class="hm-cell ${i ? `hm-${i}` : ""}"></div>`).join("")}<span>More</span></div>`;
+    const legend = [0, 1, 2, 3, 4].map((i) => `<div class="hm-cell ${i ? `hm-${i}` : ""}"></div>`).join("");
+    return `<div class="heatmap-wrap"><div class="heatmap">${cells.join("")}</div></div><div class="hm-legend"><span>Less</span>${legend}<span>More</span></div>`;
   }
 
   function buildTickMarks(timestamps, seriesTitle) {
@@ -1118,31 +1262,23 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
 
     const dayEntries = [...byDay.values()].sort((a, b) => a.ts - b.ts);
     const marks = [];
-    let i = 0;
-    while (i < dayEntries.length) {
+    for (let i = 0; i < dayEntries.length;) {
       let j = i;
-      while (j + 1 < dayEntries.length && dayEntries[j + 1].ts - dayEntries[j].ts <= BINGE_GAP_MS) {
-        j++;
-      }
-      const count = j - i + 1;
-      for (let k = i; k <= j; k++) {
-        const isBinge = count >= 2;
-        marks.push({ ...dayEntries[k], binge: isBinge });
-      }
+      while (j + 1 < dayEntries.length && dayEntries[j + 1].ts - dayEntries[j].ts <= BINGE_GAP_MS) j++;
+      const binge = j - i + 1 >= 2;
+      for (let k = i; k <= j; k++) marks.push({ ...dayEntries[k], binge });
       i = j + 1;
     }
     return marks;
   }
 
-  function renderGanttTimeline(kind, rows) {
-    ganttTickIndex = new Map();
+  function collectGanttItems(kind, rows, winStart, winEnd, nowTs) {
     const store = cache[kind];
     const order = getListDateOrder(store);
     const q = F.q.trim().toLowerCase();
-    const nowTs = Date.now();
-
     const logSpan = new Map();
     const seriesLogs = new Map();
+
     for (const r of rows) {
       if (!r.ts) continue;
       const k = String(r.id);
@@ -1151,15 +1287,6 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
       else { cur.min = Math.min(cur.min, r.ts); cur.max = Math.max(cur.max, r.ts); }
       if (!seriesLogs.has(k)) seriesLogs.set(k, []);
       seriesLogs.get(k).push({ ts: r.ts, ep: r.ep });
-    }
-
-    const { rangeStart, rangeEnd, hasDateFilter } = activeDateRange();
-    let winStart = rangeStart;
-    let winEnd = rangeEnd;
-    if (!hasDateFilter && F.ganttSpan !== "all") {
-      const days = F.ganttSpan === "6m" ? 183 : F.ganttSpan === "1y" ? 365 : 1095;
-      winEnd = nowTs;
-      winStart = nowTs - days * 864e5;
     }
 
     const items = [];
@@ -1190,8 +1317,6 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
       if (Number.isFinite(winEnd) && start > winEnd) continue;
 
       const logs = (seriesLogs.get(k) || []).filter((x) => x.ts >= start && x.ts <= end);
-      const marks = buildTickMarks(logs, title);
-
       items.push({
         id: it.id,
         title,
@@ -1200,30 +1325,62 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
         start,
         end,
         ongoing,
-        marks
+        marks: buildTickMarks(logs, title)
       });
     }
+    return items.sort((a, b) => a.start - b.start || a.end - b.end || cmpStr(a.title, b.title));
+  }
 
+  function renderGanttToolbar(kind, itemCount, zoom) {
+    const activeLabel = kind === "anime" ? "Watching" : "Reading";
+    const statuses = [
+      ["all", "All"], ["2", "Completed"], ["1", activeLabel], ["3", "On-Hold"], ["4", "Dropped"]
+    ];
+    const spans = [
+      ["6m", "6M"], ["1y", "1Y"], ["3y", "3Y"], ["all", `All (${itemCount})`]
+    ];
+    return `
+      <div class="gantt-toolbar">
+        ${statuses.map(([v, l]) => `<button class="mini ${F.ganttStatus === v ? "on" : ""}" data-ganttstatus="${v}">${l}</button>`).join("")}
+        <span class="vsep"></span>
+        ${spans.map(([v, l]) => `<button class="mini ${F.ganttSpan === v ? "on" : ""}" data-ganttspan="${v}">${l}</button>`).join("")}
+        <span class="vsep"></span>
+        <button class="mini" data-ganttzoom="out" ${zoom <= 1 ? "disabled" : ""}>Zoom −</button>
+        <span class="gantt-zoom-label">${zoom}x</span>
+        <button class="mini" data-ganttzoom="in" ${zoom >= 8 ? "disabled" : ""}>Zoom +</button>
+        <button class="mini" data-ganttzoom="reset" ${zoom === 1 ? "disabled" : ""}>Reset Zoom</button>
+      </div>`;
+  }
+
+  function renderGanttTimeline(kind, rows) {
+    ganttTickIndex = new Map();
+    const nowTs = Date.now();
+    const { rangeStart, rangeEnd, hasDateFilter } = activeDateRange();
+    let winStart = rangeStart;
+    let winEnd = rangeEnd;
+    if (!hasDateFilter && F.ganttSpan !== "all") {
+      const days = F.ganttSpan === "6m" ? 183 : F.ganttSpan === "1y" ? 365 : 1095;
+      winEnd = nowTs;
+      winStart = nowTs - days * DAY_MS;
+    }
+
+    const items = collectGanttItems(kind, rows, winStart, winEnd, nowTs);
     if (!items.length) {
       return `<div class="muted">No series in this time range. Try switching the range button (e.g. <b>All</b>) or clearing filters.</div>`;
     }
 
-    items.sort((a, b) => a.start - b.start || a.end - b.end || cmpStr(a.title, b.title));
-
     const minTs = Number.isFinite(winStart) ? winStart : Math.min(...items.map((x) => x.start));
     const maxTs = Number.isFinite(winEnd) ? winEnd : Math.max(...items.map((x) => x.end));
-    const spanMs = Math.max(864e5, maxTs - minTs);
+    const spanMs = Math.max(DAY_MS, maxTs - minTs);
     const zoom = Math.max(1, Math.min(8, Number(F.ganttZoom) || 1));
-    const gridMinWidth = Math.round(780 * zoom);
-
     const tickCount = zoom >= 4 ? 12 : zoom >= 2 ? 9 : 6;
-    const ticks = [];
-    for (let i = 0; i <= tickCount; i++) {
+
+    const ticks = Array.from({ length: tickCount + 1 }, (_, i) => {
       const t = minTs + (spanMs * i) / tickCount;
       const d = new Date(t);
       const label = `${MNAMES[d.getMonth()]} ${d.getDate()}, '${String(d.getFullYear()).slice(-2)}`;
-      ticks.push(`<span class="gantt-tick" style="left:${((i / tickCount) * 100).toFixed(2)}%">${esc(label)}</span>`);
-    }
+      return `<span class="gantt-tick" style="left:${((i / tickCount) * 100).toFixed(2)}%">${esc(label)}</span>`;
+    });
 
     const rowsHtml = items.map((b) => {
       const s = Math.max(minTs, b.start);
@@ -1232,9 +1389,9 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
       const width = b.start === b.end ? 0 : Math.max(0.25, ((e - s) / spanMs) * 100);
       const cls = [1, 2, 3, 4].includes(b.status) ? `gantt-s${b.status}` : "gantt-s0";
       const spanText = `${dayKey(b.start)} → ${b.ongoing ? "now" : dayKey(b.end)}`;
+
       const visibleMarks = b.marks.filter((m) => m.ts >= s && m.ts <= e && m.ts >= minTs && m.ts <= maxTs);
-      const maxMarks = Math.min(800, Math.round(300 * zoom));
-      const step = Math.max(1, Math.ceil(visibleMarks.length / maxMarks));
+      const step = Math.max(1, Math.ceil(visibleMarks.length / Math.min(800, Math.round(300 * zoom))));
       const marksHtml = visibleMarks
         .filter((_, idx) => idx % step === 0)
         .map((m, idx) => {
@@ -1260,25 +1417,9 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
 
     const activeLabel = kind === "anime" ? "Watching" : "Reading";
     return `
-      <div class="gantt-toolbar">
-        <button class="mini ${F.ganttStatus === "all" ? "on" : ""}" data-ganttstatus="all">All</button>
-        <button class="mini ${F.ganttStatus === "2" ? "on" : ""}" data-ganttstatus="2">Completed</button>
-        <button class="mini ${F.ganttStatus === "1" ? "on" : ""}" data-ganttstatus="1">${activeLabel}</button>
-        <button class="mini ${F.ganttStatus === "3" ? "on" : ""}" data-ganttstatus="3">On-Hold</button>
-        <button class="mini ${F.ganttStatus === "4" ? "on" : ""}" data-ganttstatus="4">Dropped</button>
-        <span class="vsep"></span>
-        <button class="mini ${F.ganttSpan === "6m" ? "on" : ""}" data-ganttspan="6m">6M</button>
-        <button class="mini ${F.ganttSpan === "1y" ? "on" : ""}" data-ganttspan="1y">1Y</button>
-        <button class="mini ${F.ganttSpan === "3y" ? "on" : ""}" data-ganttspan="3y">3Y</button>
-        <button class="mini ${F.ganttSpan === "all" ? "on" : ""}" data-ganttspan="all">All (${items.length})</button>
-        <span class="vsep"></span>
-        <button class="mini" data-ganttzoom="out" ${zoom <= 1 ? "disabled" : ""}>Zoom −</button>
-        <span class="gantt-zoom-label">${zoom}x</span>
-        <button class="mini" data-ganttzoom="in" ${zoom >= 8 ? "disabled" : ""}>Zoom +</button>
-        <button class="mini" data-ganttzoom="reset" ${zoom === 1 ? "disabled" : ""}>Reset Zoom</button>
-      </div>
+      ${renderGanttToolbar(kind, items.length, zoom)}
       <div class="gantt-box">
-        <div class="gantt-grid" style="min-width:${gridMinWidth}px">
+        <div class="gantt-grid" style="min-width:${Math.round(780 * zoom)}px">
           <div class="gantt-hdr">
             <div class="gantt-hdr-title">Series &amp; Dates (Start → End)</div>
             <div class="gantt-axis">${ticks.join("")}</div>
@@ -1297,8 +1438,8 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
   }
 
   function renderTable(cols, rows, comparators) {
-    const dir = F.dir, cmp = comparators[F.sort] || Object.values(comparators)[0];
-    const data = rows.slice().sort((a, b) => cmp(a, b, dir));
+    const cmp = comparators[F.sort] || Object.values(comparators)[0];
+    const data = rows.slice().sort((a, b) => cmp(a, b, F.dir));
     const pages = Math.max(1, Math.ceil(data.length / PAGE));
     F.page = Math.min(F.page, pages - 1);
     const slice = data.slice(F.page * PAGE, (F.page + 1) * PAGE);
@@ -1307,7 +1448,12 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
       ? `<th data-sort="${c.sort}">${c.label}${F.sort === c.sort ? (F.dir === 1 ? " ▲" : " ▼") : ""}</th>`
       : `<th>${c.label}</th>`).join("")}</tr></thead>`;
     const body = `<tbody>${slice.map((r) => `<tr>${cols.map((c) => `<td>${c.render(r)}</td>`).join("")}</tr>`).join("")}</tbody>`;
-    const pager = `<div class="pager"><button data-page="-1" ${F.page <= 0 ? "disabled" : ""}>‹ Prev</button><span class="muted">Page <input type="number" id="f-page-input" min="1" max="${pages}" value="${F.page + 1}" style="width:72px;padding:3px 6px;text-align:center"> / ${pages} · ${data.length.toLocaleString()} rows</span><button data-page="1" ${F.page >= pages - 1 ? "disabled" : ""}>Next ›</button></div>`;
+    const pager = `
+      <div class="pager">
+        <button data-page="-1" ${F.page <= 0 ? "disabled" : ""}>‹ Prev</button>
+        <span class="muted">Page <input type="number" id="f-page-input" min="1" max="${pages}" value="${F.page + 1}" style="width:72px;padding:3px 6px;text-align:center"> / ${pages} · ${data.length.toLocaleString()} rows</span>
+        <button data-page="1" ${F.page >= pages - 1 ? "disabled" : ""}>Next ›</button>
+      </div>`;
     return `<table>${head}${body}</table>${pager}`;
   }
 
@@ -1361,18 +1507,20 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
   }
 
   function renderNotesModal() {
-    if (!F.showNotes) return "";
+    if (!F.showNotes || !cache.showPersonalNotes) return "";
     return `
       <div class="modal-backdrop" data-act="close-notes">
         <div class="modal-box">
           <div class="card-hdr">
-            <h3 style="font-size:14px;color:#fff;text-transform:none;letter-spacing:0">Changes, Fixes &amp; Feature Ideas</h3>
+            <h3 style="font-size:14px;color:#fff;text-transform:none;letter-spacing:0">Changes, Fixes &amp; Feature Ideas (Personal)</h3>
             <button class="mini" data-act="close-notes">✕</button>
           </div>
           <p class="muted" style="margin:0 0 10px;font-size:12px">
-            Jot down bugs, tweaks, or new features saved automatically in your script cache.
+            Stored separately under <code>${esc(NOTES_KEY)}</code> so personal notes stay out of public cache exports.
           </p>
-          <textarea id="notes-area" rows="12" style="width:100%;background:#13171d;color:#d9dee5;border:1px solid #333b47;border-radius:8px;padding:10px;font:inherit;resize:vertical" placeholder="- Fix: ...\n- Change: ...\n- Feature: ...">${esc(cache.notes || "")}</textarea>
+          <textarea id="notes-area" rows="12" style="width:100%;background:#13171d;color:#d9dee5;border:1px solid #333b47;border-radius:8px;padding:10px;font:inherit;resize:vertical" placeholder="- Fix: ...
+- Change: ...
+- Feature: ...">${esc(cache.notes || "")}</textarea>
           <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:12px;align-items:center">
             <button class="primary" data-act="save-notes">Save Notes</button>
             <button data-act="copy-notes">Copy Text</button>
@@ -1400,6 +1548,9 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
     const unit = isAnime ? "Episodes" : "Chapters";
     const missingDur = isAnime ? Object.values(store.items).filter((it) => it && it.watched > 0 && !it.durationFetched).length : 0;
     const exCount = Object.keys(cache.mangaExceptions || {}).length;
+    const notesBtn = cache.showPersonalNotes
+      ? `<button data-act="open-notes">Notes / Ideas</button>`
+      : "";
 
     sh.getElementById("hdr").innerHTML = `
       <div class="hdr-top">
@@ -1408,7 +1559,7 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
         <button data-kind="manga" class="${!isAnime ? "on" : ""}">Manga</button>
         <button data-act="user">User: ${esc(cache.user)}</button>
         <button data-act="open-ex">Manga Exceptions (${exCount})</button>
-        <button data-act="open-notes">Notes / Ideas</button>
+        ${notesBtn}
         <span class="sp"></span>
         <span class="muted">${store.lastSync ? "Last sync: " + fmtDT(store.lastSync) : "Never synced"}</span>
         <button class="primary" data-act="sync" ${sync.running ? "disabled" : ""}>Sync new</button>
@@ -1515,7 +1666,7 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
         <div class="card"><div class="card-hdr"><h3>Series Start → Finish Timeline ${infoBtn("gantt")}</h3></div>${renderGanttTimeline(kind, rows)}</div>
         <div class="card">
           <div class="card-hdr">
-            <h3>${useYearHrs ? `Hours Watched Per Year` : `${unit} Per Year`}</h3>
+            <h3>${useYearHrs ? "Hours Watched Per Year" : `${unit} Per Year`}</h3>
             ${isAnime && ys.length ? `<div class="filter-group"><button class="mini ${!useYearHrs ? "on" : ""}" data-yearmetric="eps">By ${unit}</button><button class="mini ${useYearHrs ? "on" : ""}" data-yearmetric="hours">By Hours</button></div>` : ""}
           </div>
           ${ys.length
@@ -1696,6 +1847,14 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
     else hideHoverCard();
   }
 
+  function syncNotesFromEditor() {
+    const area = sh?.getElementById("notes-area");
+    if (!area) return cache.notes || "";
+    cache.notes = area.value;
+    save();
+    return cache.notes;
+  }
+
   function onClick(e) {
     hideHoverCard();
 
@@ -1751,39 +1910,32 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
         F.showExceptions = false;
         render();
         break;
-      case "open-notes": F.showNotes = true; render(); break;
+      case "open-notes":
+        if (!cache.showPersonalNotes) break;
+        F.showNotes = true;
+        render();
+        break;
       case "close-notes":
         if (t.classList.contains("modal-backdrop") && e.target !== t) return;
-        {
-          const area = sh.getElementById("notes-area");
-          if (area) { cache.notes = area.value; save(); }
-        }
+        syncNotesFromEditor();
         F.showNotes = false;
         render();
         break;
       case "save-notes": {
-        const area = sh.getElementById("notes-area");
-        cache.notes = area ? area.value : "";
-        save();
+        syncNotesFromEditor();
         const stEl = sh.getElementById("notes-status");
         if (stEl) stEl.textContent = "Saved!";
         break;
       }
       case "copy-notes": {
-        const area = sh.getElementById("notes-area");
-        const txt = area ? area.value : (cache.notes || "");
-        cache.notes = txt;
-        save();
+        const txt = syncNotesFromEditor();
         navigator.clipboard?.writeText(txt).catch(() => {});
         const stEl = sh.getElementById("notes-status");
         if (stEl) stEl.textContent = "Copied to clipboard!";
         break;
       }
       case "dl-notes": {
-        const area = sh.getElementById("notes-area");
-        const txt = area ? area.value : (cache.notes || "");
-        cache.notes = txt;
-        save();
+        const txt = syncNotesFromEditor();
         download("mal-history-notes.md", txt, "text/markdown");
         break;
       }
@@ -1813,14 +1965,16 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
       case "thisyear": Object.assign(F, { year: String(new Date().getFullYear()), from: "", to: "", page: 0 }); render(true); break;
       case "last30": {
         const d = Date.now();
-        Object.assign(F, { to: dayKey(d), from: dayKey(d - 30 * 864e5), year: "all", page: 0 });
+        Object.assign(F, { to: dayKey(d), from: dayKey(d - 30 * DAY_MS), year: "all", page: 0 });
         render(true); break;
       }
       case "reset": Object.assign(F, { year: "all", from: "", to: "", q: "", types: null, page: 0 }); render(true); break;
       case "user": {
         const u = prompt("Enter MAL username:", cache.user)?.trim();
         if (u && u !== cache.user && confirm(`Switch user to "${u}" and clear cached data?`)) {
-          cache = Object.assign(defaultCache(), { user: u });
+          const prevNotes = cache.notes;
+          const prevShowNotes = cache.showPersonalNotes;
+          cache = Object.assign(defaultCache(), { user: u, showPersonalNotes: prevShowNotes, notes: prevNotes });
           F.types = null; F.page = 0; F.expandedIds.clear(); save(); render(true);
         }
         break;
@@ -1828,20 +1982,28 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
       case "csv": {
         const q = (s) => `"${String(s).replace(/"/g, '""')}"`;
         const rows = filteredRows().sort((a, b) => (a.ts || 0) - (b.ts || 0));
-        download(`mal-${F.kind}-history.csv`, ["Title,Type,Ep/Ch,Date,Estimated", ...rows.map((r) => [q(r.title), q(r.type), r.ep ?? "", q(fmtDT(r.ts)), r.estimated ? "yes" : "no"].join(","))].join("\n"), "text/csv");
+        download(
+          `mal-${F.kind}-history.csv`,
+          [
+            "Title,Type,Ep/Ch,Date,Estimated",
+            ...rows.map((r) => [q(r.title), q(r.type), r.ep ?? "", q(fmtDT(r.ts)), r.estimated ? "yes" : "no"].join(","))
+          ].join("\n")
+        );
         break;
       }
-      case "json": download("mal-history-backup.json", JSON.stringify(cache), "application/json"); break;
+      case "json": download("mal-history-backup.json", JSON.stringify(buildPublicCachePayload()), "application/json"); break;
       case "import": {
         const inp = Object.assign(document.createElement("input"), { type: "file", accept: ".json" });
         inp.onchange = async () => {
           try {
             const j = JSON.parse(await inp.files[0].text());
             if (!j || (!j.anime && !j.manga)) throw 0;
+            const importedNotes = typeof j.notes === "string" && j.notes.length > 0 ? j.notes : cache.notes;
             const next = Object.assign(defaultCache(), {
               user: String(j.user || cache.user || ""),
-              mangaExceptions: typeof j.mangaExceptions === "object" && j.mangaExceptions ? j.mangaExceptions : {},
-              notes: typeof j.notes === "string" ? j.notes : ""
+              mangaExceptions: isPlainObject(j.mangaExceptions) ? j.mangaExceptions : {},
+              showPersonalNotes: typeof j.showPersonalNotes === "boolean" ? j.showPersonalNotes : cache.showPersonalNotes,
+              notes: importedNotes
             });
             for (const k of ["anime", "manga"]) if (j[k]) Object.assign(next[k], { items: j[k].items || {}, recs: j[k].recs || {}, lastSync: Number(j[k].lastSync) || 0 });
             cache = next; F.types = null; F.page = 0; F.expandedIds.clear(); save(); render(true);
@@ -1903,7 +2065,16 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
     qTimer = setTimeout(() => render(), 200);
   }
 
+  function togglePersonalNotesMenu() {
+    cache.showPersonalNotes = !cache.showPersonalNotes;
+    if (!cache.showPersonalNotes) F.showNotes = false;
+    save();
+    if (host) render();
+    alert(cache.showPersonalNotes ? "Personal Notes UI enabled." : "Personal Notes UI hidden.");
+  }
+
   GM_registerMenuCommand("Open MAL Full History", open);
+  GM_registerMenuCommand("Toggle Personal Notes", togglePersonalNotesMenu);
   const btn = Object.assign(document.createElement("button"), { textContent: "📊 History", onclick: open });
   btn.style.cssText = "position:fixed;right:16px;bottom:16px;z-index:99999;padding:8px 14px;border-radius:99px;border:0;background:#2e51a2;color:#fff;font:600 13px system-ui;cursor:pointer;box-shadow:0 2px 8px #0006";
   document.body.appendChild(btn);
