@@ -1,9 +1,9 @@
 // ==UserScript==
 // @name         MAL Full History Dashboard (Anime + Manga)
 // @namespace    mal-full-history
-// @version      1.0.0
+// @version      1.0.1
 // @description  Dedicated multi-page watch/read history dashboard from MAL with exact durations, heatmap, timeline, stats, and missing episode/date trackers
-// @icon         https://myanimelist.net/favicon.ico
+// @icon        https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=http://myanimelist.net&size=64
 // @match        https://myanimelist.net/*
 // @exclude      https://myanimelist.net/ajaxtb.php*
 // @grant        GM_getValue
@@ -991,7 +991,7 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
 .ex-form label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:#8e99a8}
 .gantt-toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-bottom:10px}
 .gantt-zoom-label{font-size:12px;color:#8e99a8;font-variant-numeric:tabular-nums}
-.gantt-box{border:1px solid #232933;border-radius:8px;background:#13171d;overflow:auto;max-height:540px}
+.gantt-box{border:1px solid #232933;border-radius:8px;background:#13171d;overflow:auto;max-height:540px;scrollbar-width:none;-ms-overflow-style:none}.gantt-box::-webkit-scrollbar{display:none}
 .gantt-grid{min-width:780px}
 .gantt-hdr{position:sticky;top:0;z-index:3;display:grid;grid-template-columns:230px 1fr;background:#181c23;border-bottom:1px solid #282e38;font-size:11px;color:#8e99a8}
 .gantt-hdr-title{padding:6px 10px;border-right:1px solid #282e38;font-weight:600}
