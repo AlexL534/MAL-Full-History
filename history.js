@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         MAL Full History Dashboard (Anime + Manga)
 // @namespace    mal-full-history
-// @version      1.0.1
+// @version      1.0.2
 // @description  Dedicated multi-page watch/read history dashboard from MAL with exact durations, heatmap, timeline, stats, and missing episode/date trackers
 // @icon        https://t3.gstatic.com/faviconV2?client=SOCIAL&type=FAVICON&fallback_opts=TYPE,SIZE,URL&url=http://myanimelist.net&size=64
 // @match        https://myanimelist.net/*
@@ -9,6 +9,8 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_xmlhttpRequest
+// @connect      malscraper.azurewebsites.net
 // @run-at       document-idle
 // @updateURL    https://raw.githubusercontent.com/AlexL534/MAL-Full-History/main/history.js
 // @downloadURL  https://raw.githubusercontent.com/AlexL534/MAL-Full-History/main/history.js
@@ -159,6 +161,22 @@
     if (s.startsWith("//")) return "https:" + s;
     if (s.startsWith("/")) return "https://cdn.myanimelist.net" + s;
     return s;
+  }
+
+  const SCRAPER_KEY = "malhist_scraper_covers_v1";
+  const SCRAPER_TTL_MS = 7 * DAY_MS;
+  let scraperMapPromise = null;
+
+  function candidateImgUrls(kind, rawUrl) {
+    const base = normalizeImgUrl(rawUrl);
+    if (!base) return [];
+    const out = [base];
+    // MAL CDN thumbnails often use l.jpg / t.jpg / .webp; try stripping size suffix if present
+    if (kind === "anime" || kind === "manga") {
+      const upgraded = base.replace(/([a-z0-9_]+)(?:t|m|s)?(\.(?:jpe?g|webp|png))(\?.*)?$/i, "$1l$2$3");
+      if (upgraded !== base && !out.includes(upgraded)) out.unshift(upgraded);
+    }
+    return out;
   }
 
   function parseChapterRanges(str) {
@@ -396,6 +414,60 @@
     };
   };
 
+  const scraperPromises = new Map();
+
+  function scraperKey(kind) {
+    return `malhist_scraper_covers_${kind}_v1`;
+  }
+
+  function fetchScraperCovers(kind, user) {
+    if (!user || (kind !== "anime" && kind !== "manga")) return Promise.resolve({});
+    const inflightKey = `${kind}:${user}`;
+    if (scraperPromises.has(inflightKey)) return scraperPromises.get(inflightKey);
+
+    const storageKey = scraperKey(kind);
+    const cached = GM_getValue(storageKey, null);
+    if (
+      cached?.user === user &&
+      cached?.ts &&
+      (Date.now() - cached.ts) < SCRAPER_TTL_MS &&
+      isPlainObject(cached.map)
+    ) {
+      return Promise.resolve(cached.map);
+    }
+
+    const url = `https://malscraper.azurewebsites.net/covers/${kind}/${encodeURIComponent(user)}/presets/dataimagelinkbefore`;
+    const promise = new Promise((resolve) => {
+      if (typeof GM_xmlhttpRequest !== "function") return resolve({});
+      GM_xmlhttpRequest({
+        method: "GET",
+        url,
+        timeout: 10000,
+        headers: { Referer: "https://myanimelist.net/" },
+        onload: (res) => {
+          if (res.status < 200 || res.status >= 300) return resolve({});
+          const map = {};
+          const re = /\[data-id="(\d+)"\][^}]*?url\(["']?([^"')]+)["']?\)/gi;
+          for (const m of String(res.responseText || "").matchAll(re)) {
+            const normalized = normalizeImgUrl(m[2]);
+            if (normalized) map[m[1]] = normalized;
+          }
+          if (Object.keys(map).length) {
+            GM_setValue(storageKey, { user, ts: Date.now(), map });
+          }
+          resolve(map);
+        },
+        onerror: () => resolve({}),
+        ontimeout: () => resolve({})
+      });
+    }).finally(() => {
+      scraperPromises.delete(inflightKey);
+    });
+
+    scraperPromises.set(inflightKey, promise);
+    return promise;
+  }
+
   async function fetchEntryImage(kind, id) {
     const key = `${kind}:${id}`;
     const it = cache[kind]?.items?.[id];
@@ -404,13 +476,21 @@
 
     const promise = (async () => {
       try {
+        let url = "";
         const res = await fetch(`/${kind}/${encodeURIComponent(id)}`, { credentials: "include" });
-        if (!res.ok) return "";
-        const doc = new DOMParser().parseFromString(await res.text(), "text/html");
-        const og = doc.querySelector('meta[property="og:image"]')?.getAttribute("content") || "";
-        const poster = doc.querySelector("img.ac[data-src], img.ac[src]")?.getAttribute("data-src")
-          || doc.querySelector("img.ac[src]")?.getAttribute("src") || "";
-        const url = normalizeImgUrl(og || poster);
+        if (res.ok) {
+          const doc = new DOMParser().parseFromString(await res.text(), "text/html");
+          const og = doc.querySelector('meta[property="og:image"]')?.getAttribute("content") || "";
+          const poster = doc.querySelector("img.ac[data-src], img.ac[src]")?.getAttribute("data-src")
+            || doc.querySelector("img.ac[src]")?.getAttribute("src") || "";
+          url = normalizeImgUrl(og || poster);
+        }
+
+        if (!url && cache.user) {
+          const map = await fetchScraperCovers(kind, cache.user);
+          url = normalizeImgUrl(map[String(id)] || "");
+        }
+
         if (url && cache[kind]?.items?.[id]) {
           cache[kind].items[id].img = url;
           save();
@@ -1129,12 +1209,30 @@ td a{color:#7da6ff;text-decoration:none}td a:hover{text-decoration:underline}
     };
   }
 
-  function hoverCardHtml(info, placeholder = "") {
-    const media = info.img
-      ? `<img src="${esc(info.img)}" alt="${esc(info.title)}">`
+  function hoverCardHtml(info, placeholder = "", kind = F.kind) {
+    const urls = info.img ? candidateImgUrls(kind, info.img) : [];
+    const media = urls.length
+      ? `<img src="${esc(urls[0])}" data-fallbacks="${esc(JSON.stringify(urls.slice(1)))}" alt="${esc(info.title)}">`
       : `<div class="hc-ph">${esc(placeholder || "Loading cover…")}</div>`;
     const meta = info.meta ? `<div class="hc-meta">${esc(info.meta)}</div>` : "";
     return `${media}<div class="hc-title">${esc(info.title)}</div>${meta}`;
+  }
+
+  function onImgError(e) {
+    const img = e.target;
+    if (!(img instanceof HTMLImageElement) || !img.dataset.fallbacks) return;
+    let list = [];
+    try { list = JSON.parse(img.dataset.fallbacks); } catch (_) { return; }
+    const next = list.shift();
+    img.dataset.fallbacks = JSON.stringify(list);
+    if (next) {
+      img.src = next;
+    } else {
+      img.replaceWith(Object.assign(document.createElement("div"), {
+        className: "hc-ph",
+        textContent: "No cover available"
+      }));
+    }
   }
 
   async function showHoverCard(target, clientX, clientY) {
